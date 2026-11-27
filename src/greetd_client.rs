@@ -26,7 +26,8 @@ pub enum AuthStep {
     Info { message: String, is_error: bool },
     /// Authentication succeeded; the session can now be started.
     Success,
-    /// Authentication failed; the session was already cancelled by greetd.
+    /// Authentication failed; the greeter must still `cancel_session` before
+    /// it can create a new one.
     Failure(String),
 }
 

@@ -235,6 +235,10 @@ impl App {
     /// `Ok(false)` if authentication failed (message already set).
     fn run_auth_flow(&mut self) -> Result<bool> {
         let mut client = GreetdClient::connect()?;
+        // greetd keeps a half-finished session around until it is cancelled,
+        // and refuses `create_session` while one exists. Drop any leftover
+        // from an earlier attempt (the error for "nothing to cancel" is fine).
+        let _ = client.cancel_session();
         let mut step = client.create_session(&self.username)?;
         let mut password_sent = false;
 
@@ -266,6 +270,9 @@ impl App {
                         },
                         true,
                     ));
+                    // greetd does not discard the session on a failed
+                    // attempt; without this every retry would be rejected.
+                    let _ = client.cancel_session();
                     return Ok(false);
                 }
             }
