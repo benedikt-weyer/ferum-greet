@@ -30,6 +30,8 @@ pub struct App {
     cfg: Config,
     username: TextField,
     password: TextField,
+    /// Show the password as text instead of dots (the eye icon toggles it).
+    show_password: bool,
     focus: Focus,
     session_index: usize,
     message: Option<(String, bool)>,
@@ -45,6 +47,8 @@ struct Layout {
     card: Rect,
     username: Rect,
     password: Rect,
+    /// The eye icon at the right end of the password field.
+    eye: Rect,
     session: Rect,
     /// Left third of the session field - clicking it steps to the previous
     /// session, mirroring the `‹` chevron drawn there.
@@ -63,6 +67,7 @@ impl App {
         App {
             username,
             password: TextField::default(),
+            show_password: false,
             focus: Focus::Password,
             session_index,
             message: None,
@@ -225,6 +230,9 @@ impl App {
             self.focus = Focus::Session;
         } else if l.username.contains(x, y) {
             self.focus = Focus::Username;
+        } else if l.eye.contains(x, y) {
+            self.show_password = !self.show_password;
+            self.focus = Focus::Password;
         } else if l.password.contains(x, y) {
             self.focus = Focus::Password;
         } else if l.session.contains(x, y) {
@@ -355,6 +363,8 @@ impl App {
 
         let username = Rect { x: card_x + 32.0, y: username_y, w: field_w, h: field_h };
         let password = Rect { x: card_x + 32.0, y: password_y, w: field_w, h: field_h };
+        let eye_w = 44.0;
+        let eye = Rect { x: password.x + field_w - eye_w, y: password_y, w: eye_w, h: field_h };
         let session =Rect { x: card_x + 32.0, y: session_y, w: field_w, h: field_h };
         let session_prev = Rect { x: session.x, y: session.y, w: field_w / 3.0, h: field_h };
         let session_next =
@@ -369,6 +379,7 @@ impl App {
             card,
             username,
             password,
+            eye,
             session,
             session_prev,
             session_next,
@@ -436,8 +447,15 @@ impl App {
             username_color,
         ));
 
-        // What the password field shows: one dot per character.
-        let shown_password = |chars: usize| -> String { "•".repeat(chars) };
+        // What the password field shows: the text itself, or one dot per
+        // character while hidden.
+        let shown_password = |chars: usize| -> String {
+            if self.show_password {
+                self.password.text().chars().take(chars).collect()
+            } else {
+                "•".repeat(chars)
+            }
+        };
         let password_display = if self.password.is_empty() {
             "Password".to_string()
         } else {
@@ -477,6 +495,38 @@ impl App {
                     color: [0.92, 0.92, 0.95, 0.95],
                     radius: 1.0,
                 });
+            }
+        }
+
+        // Eye icon: an open eye while the password is visible, struck
+        // through while it is hidden. Built from rounded quads, so it
+        // doesn't depend on the font having an eye glyph.
+        {
+            let (cx, cy) = (l.eye.x + l.eye.w / 2.0, l.eye.y + l.eye.h / 2.0);
+            let shade = if hovering(l.eye) { 1.0 } else { 0.78 };
+            let light = [shade, shade, shade + 0.02, 0.95];
+            let dark = [0.08, 0.09, 0.11, 1.0];
+            let quad = |x: f32, y: f32, w: f32, h: f32, radius: f32, color: [f32; 4]| SolidQuad {
+                rect: Rect { x, y, w, h },
+                color,
+                radius,
+            };
+            panels.push(quad(cx - 12.0, cy - 7.0, 24.0, 14.0, 7.0, light));
+            panels.push(quad(cx - 3.5, cy - 3.5, 7.0, 7.0, 3.5, dark));
+            if !self.show_password {
+                const STEPS: i32 = 12;
+                let dot_at = |i: i32| {
+                    let t = i as f32 / STEPS as f32;
+                    (cx - 10.0 + 20.0 * t, cy + 9.0 - 18.0 * t)
+                };
+                for i in 0..=STEPS {
+                    let (x, y) = dot_at(i);
+                    panels.push(quad(x - 2.5, y - 2.5, 5.0, 5.0, 2.5, dark));
+                }
+                for i in 0..=STEPS {
+                    let (x, y) = dot_at(i);
+                    panels.push(quad(x - 1.25, y - 1.25, 2.5, 2.5, 1.25, light));
+                }
             }
         }
 
