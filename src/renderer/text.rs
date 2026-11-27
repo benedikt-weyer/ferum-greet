@@ -13,6 +13,13 @@ pub struct Label {
     pub color: Color,
 }
 
+impl Label {
+    /// Width of the widest laid-out line, in pixels.
+    pub fn width(&self) -> f32 {
+        self.buffer.layout_runs().map(|run| run.line_w).fold(0.0, f32::max)
+    }
+}
+
 pub struct TextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,

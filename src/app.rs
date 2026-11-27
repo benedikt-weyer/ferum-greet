@@ -10,6 +10,7 @@ use crate::keymap::Key;
 use crate::power::PowerAction;
 use crate::renderer::{Gpu, Rect, Renderer, SolidQuad};
 use crate::session;
+use crate::text_field::TextField;
 
 #[derive(PartialEq, Eq)]
 enum Focus {
@@ -27,8 +28,8 @@ pub enum Outcome {
 
 pub struct App {
     cfg: Config,
-    username: String,
-    password: String,
+    username: TextField,
+    password: TextField,
     focus: Focus,
     session_index: usize,
     message: Option<(String, bool)>,
@@ -57,11 +58,11 @@ struct Layout {
 
 impl App {
     pub fn new(cfg: Config) -> Self {
-        let username = session::load_last_user(&cfg).unwrap_or_default();
+        let username = TextField::from_text(session::load_last_user(&cfg).unwrap_or_default());
         let session_index = cfg.selected_session_index();
         App {
             username,
-            password: String::new(),
+            password: TextField::default(),
             focus: Focus::Password,
             session_index,
             message: None,
@@ -106,12 +107,37 @@ impl App {
         match key {
             Key::Char(c) => {
                 if let Some(field) = self.field_mut() {
-                    field.push(c);
+                    field.insert(c);
                 }
             }
-            Key::Backspace | Key::Delete => {
+            Key::Backspace => {
                 if let Some(field) = self.field_mut() {
-                    field.pop();
+                    field.backspace();
+                }
+            }
+            Key::Delete => {
+                if let Some(field) = self.field_mut() {
+                    field.delete();
+                }
+            }
+            // Left/Right move the caret in a text field and step through
+            // sessions when the session picker has focus.
+            Key::Left => match self.field_mut() {
+                Some(field) => field.left(),
+                None => self.cycle_session(-1),
+            },
+            Key::Right => match self.field_mut() {
+                Some(field) => field.right(),
+                None => self.cycle_session(1),
+            },
+            Key::Home => {
+                if let Some(field) = self.field_mut() {
+                    field.home();
+                }
+            }
+            Key::End => {
+                if let Some(field) = self.field_mut() {
+                    field.end();
                 }
             }
             Key::Tab => {
@@ -121,8 +147,8 @@ impl App {
                     Focus::Session => Focus::Username,
                 };
             }
-            Key::Up | Key::Left => self.cycle_session(-1),
-            Key::Down | Key::Right => self.cycle_session(1),
+            Key::Up => self.cycle_session(-1),
+            Key::Down => self.cycle_session(1),
             Key::Escape => {
                 self.password.clear();
                 self.message = None;
@@ -146,7 +172,7 @@ impl App {
         Outcome::Continue
     }
 
-    fn field_mut(&mut self) -> Option<&mut String> {
+    fn field_mut(&mut self) -> Option<&mut TextField> {
         match self.focus {
             Focus::Username => Some(&mut self.username),
             Focus::Password => Some(&mut self.password),
@@ -239,7 +265,7 @@ impl App {
         // and refuses `create_session` while one exists. Drop any leftover
         // from an earlier attempt (the error for "nothing to cancel" is fine).
         let _ = client.cancel_session();
-        let mut step = client.create_session(&self.username)?;
+        let mut step = client.create_session(self.username.text())?;
         let mut password_sent = false;
 
         loop {
@@ -248,7 +274,7 @@ impl App {
                     log::debug!("greetd prompt: {message} (secret={secret})");
                     let answer = if secret && !password_sent {
                         password_sent = true;
-                        self.password.clone()
+                        self.password.text().to_string()
                     } else {
                         String::new()
                     };
@@ -293,7 +319,7 @@ impl App {
 
         match client.start_session(cmd, session.env.clone())? {
             AuthStep::Success => {
-                session::save_last_user(&self.cfg, &self.username);
+                session::save_last_user(&self.cfg, self.username.text());
                 Ok(true)
             }
             AuthStep::Failure(description) => {
@@ -324,7 +350,7 @@ impl App {
 
         let username = Rect { x: card_x + 32.0, y: username_y, w: field_w, h: field_h };
         let password = Rect { x: card_x + 32.0, y: password_y, w: field_w, h: field_h };
-        let session = Rect { x: card_x + 32.0, y: session_y, w: field_w, h: field_h };
+        let session =Rect { x: card_x + 32.0, y: session_y, w: field_w, h: field_h };
         let session_prev = Rect { x: session.x, y: session.y, w: field_w / 3.0, h: field_h };
         let session_next =
             Rect { x: session.x + field_w * 2.0 / 3.0, y: session.y, w: field_w / 3.0, h: field_h };
@@ -395,7 +421,7 @@ impl App {
 
         labels.push(renderer.make_label("Sign in", font * 1.4, l.card.x + 32.0, l.card.y + 28.0, [235, 235, 240]));
 
-        let username_display = if self.username.is_empty() { "Username" } else { &self.username };
+        let username_display = if self.username.is_empty() { "Username" } else { self.username.text() };
         let username_color = if self.username.is_empty() { [140, 140, 150] } else { [230, 230, 235] };
         labels.push(renderer.make_label(
             username_display,
@@ -405,8 +431,13 @@ impl App {
             username_color,
         ));
 
-        let dots: String = "•".repeat(self.password.chars().count());
-        let password_display = if self.password.is_empty() { "Password".to_string() } else { dots };
+        // What the password field shows: one dot per character.
+        let shown_password = |chars: usize| -> String { "•".repeat(chars) };
+        let password_display = if self.password.is_empty() {
+            "Password".to_string()
+        } else {
+            shown_password(self.password.char_count())
+        };
         let password_color = if self.password.is_empty() { [140, 140, 150] } else { [230, 230, 235] };
         labels.push(renderer.make_label(
             &password_display,
@@ -415,6 +446,34 @@ impl App {
             l.password.y + (l.password.h - font) / 2.0 - 2.0,
             password_color,
         ));
+
+        // Text caret in whichever text field has focus.
+        if !self.authenticating && self.confirm_power.is_none() {
+            let caret = match self.focus {
+                Focus::Username => Some((l.username, renderer.text_width(
+                    &self.username.text().chars().take(self.username.cursor()).collect::<String>(),
+                    font,
+                ))),
+                Focus::Password => {
+                    let before = shown_password(self.password.cursor());
+                    Some((l.password, renderer.text_width(&before, font)))
+                }
+                Focus::Session => None,
+            };
+            if let Some((field, offset)) = caret {
+                let caret_h = font * 1.2;
+                panels.push(SolidQuad {
+                    rect: Rect {
+                        x: field.x + 14.0 + offset,
+                        y: field.y + (field.h - caret_h) / 2.0,
+                        w: 2.0,
+                        h: caret_h,
+                    },
+                    color: [0.92, 0.92, 0.95, 0.95],
+                    radius: 1.0,
+                });
+            }
+        }
 
         let has_choice = self.cfg.sessions.len() > 1;
         let chevron_color = if has_choice { [190, 190, 200] } else { [90, 90, 100] };

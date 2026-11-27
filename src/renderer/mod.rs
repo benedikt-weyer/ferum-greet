@@ -125,6 +125,11 @@ impl Renderer {
         )
     }
 
+    /// Rendered width of `text` at `size_px`, for placing a caret.
+    pub fn text_width(&mut self, text: &str, size_px: f32) -> f32 {
+        self.make_label(text, size_px, 0.0, 0.0, [0, 0, 0]).width()
+    }
+
     /// Renders one frame: the background image, then a set of solid-color
     /// panels (login card, focus highlight), then a set of text labels on
     /// top. Returns a CPU-readable copy of the result.

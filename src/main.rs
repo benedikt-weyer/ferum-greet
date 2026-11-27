@@ -13,6 +13,7 @@ mod keymap;
 mod power;
 mod renderer;
 mod session;
+mod text_field;
 
 use std::path::PathBuf;
 use std::sync::mpsc;
