@@ -9,6 +9,8 @@ use evdev::KeyCode;
 pub enum Key {
     Char(char),
     Backspace,
+    /// Ctrl+Backspace: empties the whole field.
+    ClearField,
     Delete,
     Enter,
     Tab,
@@ -98,4 +100,8 @@ pub fn map_key(code: KeyCode, shift: bool) -> Option<Key> {
 
 pub fn is_shift(code: KeyCode) -> bool {
     matches!(code, KeyCode::KEY_LEFTSHIFT | KeyCode::KEY_RIGHTSHIFT)
+}
+
+pub fn is_ctrl(code: KeyCode) -> bool {
+    matches!(code, KeyCode::KEY_LEFTCTRL | KeyCode::KEY_RIGHTCTRL)
 }

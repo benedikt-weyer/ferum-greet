@@ -54,6 +54,7 @@ pub fn spawn_keyboard_readers(tx: Sender<InputEvent>) {
 
 fn run_keyboard_reader(mut device: evdev::Device, tx: Sender<InputEvent>) {
     let mut shift_held = false;
+    let mut ctrl_held = false;
     loop {
         let events = match device.fetch_events() {
             Ok(events) => events,
@@ -71,10 +72,19 @@ fn run_keyboard_reader(mut device: evdev::Device, tx: Sender<InputEvent>) {
                 shift_held = value != 0;
                 continue;
             }
+            if keymap::is_ctrl(code) {
+                ctrl_held = value != 0;
+                continue;
+            }
             if value == 0 {
                 continue;
             }
-            if let Some(key) = keymap::map_key(code, shift_held)
+            let key = if ctrl_held && code == KeyCode::KEY_BACKSPACE {
+                Some(Key::ClearField)
+            } else {
+                keymap::map_key(code, shift_held)
+            };
+            if let Some(key) = key
                 && tx.send(InputEvent::Key(key)).is_err()
             {
                 return;

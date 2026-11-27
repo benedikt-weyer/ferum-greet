@@ -120,6 +120,11 @@ impl App {
                     field.delete();
                 }
             }
+            Key::ClearField => {
+                if let Some(field) = self.field_mut() {
+                    field.clear();
+                }
+            }
             // Left/Right move the caret in a text field and step through
             // sessions when the session picker has focus.
             Key::Left => match self.field_mut() {
