@@ -301,14 +301,11 @@ impl App {
                 }
                 AuthStep::Success => break,
                 AuthStep::Failure(description) => {
-                    self.message = Some((
-                        if description.is_empty() {
-                            "Authentication failed".to_string()
-                        } else {
-                            description
-                        },
-                        true,
-                    ));
+                    // greetd's AuthError description is the raw PAM result
+                    // (e.g. "pam_authenticate: AUTH_ERR"), which means nothing
+                    // to the person at the keyboard. Keep it for the log only.
+                    log::info!("authentication failed: {description}");
+                    self.message = Some(("Wrong username or password".to_string(), true));
                     // greetd does not discard the session on a failed
                     // attempt; without this every retry would be rejected.
                     let _ = client.cancel_session();
