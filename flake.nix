@@ -149,6 +149,10 @@
           inherit pkgs;
           ferum-greet-module = self.nixosModules.default;
         };
+        checks.vmVtTest = import ./nixos/vm-vt-test.nix {
+          inherit pkgs;
+          ferum-greet-module = self.nixosModules.default;
+        };
         checks.default = self.checks.${system}.vmTest;
 
         devShells.default = pkgs.mkShell {

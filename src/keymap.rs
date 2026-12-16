@@ -105,3 +105,7 @@ pub fn is_shift(code: KeyCode) -> bool {
 pub fn is_ctrl(code: KeyCode) -> bool {
     matches!(code, KeyCode::KEY_LEFTCTRL | KeyCode::KEY_RIGHTCTRL)
 }
+
+pub fn is_alt(code: KeyCode) -> bool {
+    matches!(code, KeyCode::KEY_LEFTALT | KeyCode::KEY_RIGHTALT)
+}

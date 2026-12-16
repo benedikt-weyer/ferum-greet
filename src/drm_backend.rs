@@ -251,6 +251,32 @@ impl DrmBackend {
         bail!("no free CRTC for connector")
     }
 
+    /// Gives up DRM master on every card, so the console or a compositor on
+    /// the VT we're switching to can drive the displays. Only call between
+    /// frames: `present` never leaves a page flip pending.
+    pub fn release_master(&self) {
+        for card in &self.cards {
+            if let Err(err) = card.release_master_lock() {
+                log::warn!("could not drop DRM master: {err}");
+            }
+        }
+    }
+
+    /// Takes DRM master back on every card after `release_master`. The kernel
+    /// lets the process that was master on an fd do this without
+    /// CAP_SYS_ADMIN; it fails while someone else holds master. Whoever had
+    /// the displays meanwhile changed their CRTCs, so the next `present`
+    /// sets each mode again instead of page flipping.
+    pub fn acquire_master(&mut self) -> Result<()> {
+        for card in &self.cards {
+            card.acquire_master_lock().context("taking DRM master back")?;
+        }
+        for out in &mut self.outputs {
+            out.first_present = true;
+        }
+        Ok(())
+    }
+
     /// Number of connected displays being driven, across every card.
     pub fn output_count(&self) -> usize {
         self.outputs.len()

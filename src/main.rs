@@ -14,18 +14,30 @@ mod power;
 mod renderer;
 mod session;
 mod text_field;
+mod vt;
 
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
 use app::Outcome;
 use config::Config;
 use drm_backend::DrmBackend;
-use input::InputEvent;
+use input::{InputControl, InputEvent};
 use renderer::{Gpu, Renderer};
+use vt::Vt;
+
+/// How often the screens are redrawn with no input, so the clock (if any)
+/// stays fresh.
+const HEARTBEAT: Duration = Duration::from_secs(30);
+/// How often the active VT is checked, to notice being switched away from
+/// (by `chvt` or the like) and back to.
+const VT_POLL: Duration = Duration::from_millis(250);
+/// How long a switch we asked for may take before we assume the kernel
+/// refused it and take the displays and input back.
+const VT_SWITCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn main() -> std::process::ExitCode {
     let config_path = std::env::args()
@@ -81,6 +93,25 @@ struct OutputSurface {
 }
 
 fn run(cfg: Config) -> Result<()> {
+    let vt = match Vt::from_stdio() {
+        Ok(vt) => {
+            log::info!("running on VT {}", vt.number());
+            Some(vt)
+        }
+        Err(err) => {
+            log::warn!("VT switching disabled: {err}");
+            None
+        }
+    };
+    // greetd restarts the greeter on its VT as soon as a session ends, even
+    // while another VT is in front (with `terminal.switch = false` it doesn't
+    // switch there either). Taking the displays and keyboards right away
+    // would then freeze the console someone is using, so only start once
+    // our VT is actually shown.
+    if let Some(vt) = &vt {
+        wait_until_active(vt);
+    }
+
     let mut drm = DrmBackend::open(&cfg.drm_device)?;
     let gpu = Gpu::new()?;
 
@@ -105,26 +136,78 @@ fn run(cfg: Config) -> Result<()> {
     let (ref_w, ref_h) = (drm.width(0) as f32, drm.height(0) as f32);
     let mut cursor: Option<(f32, f32)> = None;
 
+    let control = Arc::new(InputControl::default());
     let (tx, rx) = mpsc::channel::<InputEvent>();
-    input::spawn_keyboard_readers(tx.clone());
-    input::spawn_pointer_readers(tx);
+    input::spawn_keyboard_readers(tx.clone(), &control);
+    input::spawn_pointer_readers(tx, &control);
+
+    // Whether another VT is in front: the displays and input devices are
+    // then left to it, and nothing is drawn.
+    let mut away = false;
+    let mut warned_reacquire = false;
+    // A switch we asked for that hasn't happened yet. VT_ACTIVATE only
+    // queues it, so until then our own VT still reads as active and must
+    // not be mistaken for having been switched back to.
+    let mut switching: Option<(u16, Instant)> = None;
 
     // Render once immediately so the screens aren't blank while waiting for
-    // the first keypress, then redraw on every input event plus a slow
-    // heartbeat so the cursor/clock (if any) stays fresh. The same App
-    // state drives every output, so all monitors mirror the same UI.
+    // the first keypress, then redraw after input plus a slow heartbeat. The
+    // same App state drives every output, so all monitors mirror the same UI.
+    let mut redraw = true;
+    let mut last_draw = Instant::now();
     loop {
-        for (idx, surface) in surfaces.iter_mut().enumerate() {
-            let (out_w, out_h) = (surface.renderer.width() as f32, surface.renderer.height() as f32);
-            let out_cursor = cursor.map(|(x, y)| (x / ref_w * out_w, y / ref_h * out_h));
-            let (panels, labels) = app.draw(&gpu, &mut surface.renderer, out_cursor);
-            let frame = surface
-                .renderer
-                .render_frame(&gpu, &surface.background_tex, &panels, &labels)?;
-            drm.present(idx, &frame.data, frame.bytes_per_row)?;
+        if let Some(vt) = &vt {
+            let active = vt.active();
+            if let Some((target, since)) = switching
+                && (active == Some(target) || since.elapsed() >= VT_SWITCH_TIMEOUT)
+            {
+                if active != Some(target) {
+                    log::warn!("switch to VT {target} didn't happen");
+                }
+                switching = None;
+            }
+            match active {
+                _ if switching.is_some() => {}
+                Some(active) if active != vt.number() && !away => {
+                    log::info!("VT {active} is in front, releasing displays and input");
+                    step_away(&drm, &control);
+                    away = true;
+                }
+                Some(active) if active == vt.number() && away => match drm.acquire_master() {
+                    Ok(()) => {
+                        log::info!("back on VT {active}, taking displays and input back");
+                        control.resume();
+                        away = false;
+                        warned_reacquire = false;
+                        redraw = true;
+                    }
+                    // Someone still holds master; retried on the next poll.
+                    Err(err) if !warned_reacquire => {
+                        log::warn!("{err:#}, retrying");
+                        warned_reacquire = true;
+                    }
+                    Err(_) => {}
+                },
+                _ => {}
+            }
         }
 
-        match rx.recv_timeout(Duration::from_secs(30)) {
+        if !away && (redraw || last_draw.elapsed() >= HEARTBEAT) {
+            for (idx, surface) in surfaces.iter_mut().enumerate() {
+                let (out_w, out_h) = (surface.renderer.width() as f32, surface.renderer.height() as f32);
+                let out_cursor = cursor.map(|(x, y)| (x / ref_w * out_w, y / ref_h * out_h));
+                let (panels, labels) = app.draw(&gpu, &mut surface.renderer, out_cursor);
+                let frame = surface
+                    .renderer
+                    .render_frame(&gpu, &surface.background_tex, &panels, &labels)?;
+                drm.present(idx, &frame.data, frame.bytes_per_row)?;
+            }
+            redraw = false;
+            last_draw = Instant::now();
+        }
+
+        let timeout = if vt.is_some() { VT_POLL } else { HEARTBEAT };
+        match rx.recv_timeout(timeout) {
             Ok(event) => {
                 // Drain any additional buffered events so fast typing/mouse
                 // motion doesn't cause one redraw per queued event.
@@ -133,6 +216,11 @@ fn run(cfg: Config) -> Result<()> {
                     pending.push(event);
                 }
                 for event in pending {
+                    // Queued before we stepped away; not meant for us now.
+                    if away {
+                        continue;
+                    }
+                    redraw = true;
                     match event {
                         InputEvent::Key(key) => {
                             if let Outcome::Exit = app.handle_key(key) {
@@ -150,13 +238,54 @@ fn run(cfg: Config) -> Result<()> {
                             }
                         }
                         InputEvent::MouseButton { pressed: false } => {}
+                        InputEvent::SwitchVt(target) => {
+                            let Some(vt) = &vt else { continue };
+                            if target == vt.number() {
+                                continue;
+                            }
+                            log::info!("switching to VT {target}");
+                            // Hand everything over first, so the target VT
+                            // can draw and read the keyboard as soon as it's
+                            // in front.
+                            step_away(&drm, &control);
+                            away = true;
+                            match vt.activate(target) {
+                                Ok(()) => switching = Some((target, Instant::now())),
+                                // Still in front: the next poll takes the
+                                // displays and input back.
+                                Err(err) => log::warn!("could not switch to VT {target}: {err}"),
+                            }
+                        }
                     }
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 anyhow::bail!("all input threads exited unexpectedly");
             }
         }
     }
+}
+
+/// Blocks until `vt` is the VT in front (or its state can't be read).
+fn wait_until_active(vt: &Vt) {
+    let mut logged = false;
+    loop {
+        match vt.active() {
+            Some(active) if active != vt.number() => {
+                if !logged {
+                    log::info!("VT {active} is in front, waiting for VT {} before starting", vt.number());
+                    logged = true;
+                }
+                std::thread::sleep(VT_POLL);
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Lets go of the displays and input devices for another VT.
+fn step_away(drm: &DrmBackend, control: &InputControl) {
+    control.pause();
+    drm.release_master();
 }
