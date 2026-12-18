@@ -39,6 +39,13 @@ const VT_POLL: Duration = Duration::from_millis(250);
 /// refused it and take the displays and input back.
 const VT_SWITCH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long to wait for every connected display to report its modes before
+/// starting on just the ones that already have them.
+const DISPLAY_SETTLE: Duration = Duration::from_secs(10);
+
+/// Delay between attempts to open the displays.
+const DISPLAY_RETRY: Duration = Duration::from_millis(500);
+
 fn main() -> std::process::ExitCode {
     let config_path = std::env::args()
         .nth(1)
@@ -108,11 +115,7 @@ fn run(cfg: Config) -> Result<()> {
     // switch there either). Taking the displays and keyboards right away
     // would then freeze the console someone is using, so only start once
     // our VT is actually shown.
-    if let Some(vt) = &vt {
-        wait_until_active(vt);
-    }
-
-    let mut drm = DrmBackend::open(&cfg.drm_device)?;
+    let mut drm = open_displays(&cfg.drm_device, vt.as_ref());
     let gpu = Gpu::new()?;
 
     let mut surfaces = Vec::with_capacity(drm.output_count());
@@ -264,6 +267,40 @@ fn run(cfg: Config) -> Result<()> {
                 anyhow::bail!("all input threads exited unexpectedly");
             }
         }
+    }
+}
+
+/// Opens the displays, retrying until it works instead of exiting: right
+/// after boot the GPU driver may still be probing, and a greeter that exits
+/// makes greetd restart it until systemd's start limit stops it for good,
+/// leaving only a text console. For the first `DISPLAY_SETTLE` every
+/// connected display must report its modes; after that the greeter starts on
+/// whichever displays are ready, and keeps retrying while there are none.
+fn open_displays(device: &str, vt: Option<&Vt>) -> DrmBackend {
+    let start = Instant::now();
+    let mut last_error = String::new();
+    loop {
+        if let Some(vt) = vt {
+            wait_until_active(vt);
+        }
+        let wait_for_modes = start.elapsed() < DISPLAY_SETTLE;
+        match DrmBackend::open(device, wait_for_modes) {
+            Ok(drm) => {
+                if !last_error.is_empty() {
+                    log::info!("displays ready after {:.1}s", start.elapsed().as_secs_f32());
+                }
+                return drm;
+            }
+            Err(err) => {
+                // Log each distinct error once, not every retry.
+                let err = format!("{err:#}");
+                if err != last_error {
+                    log::warn!("could not open displays ({err}), retrying");
+                    last_error = err;
+                }
+            }
+        }
+        std::thread::sleep(DISPLAY_RETRY);
     }
 }
 

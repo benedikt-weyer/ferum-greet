@@ -184,6 +184,14 @@ in
     # to KMS and evdev without a seat daemon.
     users.users.greeter.extraGroups = [ "video" "input" ];
 
+    # If the greeter still exits (it already retries opening the displays
+    # itself), keep restarting it instead of letting systemd's start limit
+    # give up after 5 quick failures and leave only a text console.
+    systemd.services.greetd = {
+      unitConfig.StartLimitIntervalSec = 0;
+      serviceConfig.RestartSec = lib.mkDefault "1s";
+    };
+
     systemd.tmpfiles.rules = [
       "d ${cfg.stateDir} 0700 greeter greeter - -"
     ];

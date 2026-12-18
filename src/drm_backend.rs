@@ -64,13 +64,19 @@ impl DrmBackend {
     /// then drives every connected connector on each card, each with its own
     /// CRTC and preferred mode, with double-buffered dumb buffers set up for
     /// scanout.
-    pub fn open(device: &str) -> Result<Self> {
+    ///
+    /// Right after the GPU driver loads, a display can already read as
+    /// connected while its modes (from its EDID) aren't known yet. With
+    /// `wait_for_modes` such a connector fails the whole call, before any
+    /// CRTC is touched, so the caller can retry once it has settled; without
+    /// it the connector is skipped and only the others are driven.
+    pub fn open(device: &str, wait_for_modes: bool) -> Result<Self> {
         let cards = if device == "auto" {
             Self::open_all_connected()?
         } else {
             vec![(device.to_string(), Self::open_path(Path::new(device))?)]
         };
-        Self::from_cards(cards)
+        Self::from_cards(cards, wait_for_modes)
     }
 
     fn open_path(path: &Path) -> Result<Card> {
@@ -123,11 +129,11 @@ impl DrmBackend {
         Ok(found)
     }
 
-    fn from_cards(named_cards: Vec<(String, Card)>) -> Result<Self> {
-        let mut cards = Vec::with_capacity(named_cards.len());
-        let mut outputs = Vec::new();
-
-        for (card_idx, (path, card)) in named_cards.into_iter().enumerate() {
+    fn from_cards(named_cards: Vec<(String, Card)>, wait_for_modes: bool) -> Result<Self> {
+        // Query every card's connectors before setting any mode, so a retry
+        // after `wait_for_modes` bails doesn't flicker the displays.
+        let mut probed = Vec::with_capacity(named_cards.len());
+        for (path, card) in named_cards {
             let res = card
                 .resource_handles()
                 .with_context(|| format!("getting DRM resource handles for {path}"))?;
@@ -142,8 +148,38 @@ impl DrmBackend {
             // enumeration order.
             connected.sort_by_key(|c| (format!("{:?}", c.interface()), c.interface_id()));
 
+            if wait_for_modes
+                && let Some(c) = connected.iter().find(|c| c.modes().is_empty())
+            {
+                bail!(
+                    "{path}: connector {:?}{} is connected but has no modes yet",
+                    c.interface(),
+                    c.interface_id()
+                );
+            }
+            probed.push((path, card, res, connected));
+        }
+
+        let mut cards = Vec::with_capacity(probed.len());
+        let mut outputs = Vec::new();
+
+        for (card_idx, (path, card, res, connected)) in probed.into_iter().enumerate() {
             let mut used_crtcs = Vec::new();
             for connector_info in &connected {
+                let Some(mode) = connector_info
+                    .modes()
+                    .iter()
+                    .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+                    .or_else(|| connector_info.modes().first())
+                    .copied()
+                else {
+                    log::warn!(
+                        "{path}: skipping connector {:?}{}: it has no modes",
+                        connector_info.interface(),
+                        connector_info.interface_id()
+                    );
+                    continue;
+                };
                 let crtc_handle = match Self::find_crtc(&card, &res, connector_info, &used_crtcs) {
                     Ok(crtc) => crtc,
                     Err(err) => {
@@ -157,12 +193,6 @@ impl DrmBackend {
                 };
                 used_crtcs.push(crtc_handle);
 
-                let mode = *connector_info
-                    .modes()
-                    .iter()
-                    .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-                    .or_else(|| connector_info.modes().first())
-                    .context("connector has no modes")?;
                 let (width, height) = mode.size();
                 let (width, height) = (width as u32, height as u32);
 
@@ -213,7 +243,7 @@ impl DrmBackend {
         }
 
         if outputs.is_empty() {
-            bail!("no connected connector could be driven (no usable CRTC)");
+            bail!("no connected connector could be driven (no modes or no usable CRTC)");
         }
 
         Ok(DrmBackend { cards, outputs })
